@@ -1,0 +1,271 @@
+#!/usr/bin/env bash
+# measure-cutover.sh: measure how long the transport takes to move U17 between sites.
+#
+# Run on the core node as your own user (not with sudo). It drives the other
+# nodes over SSH on CloudLab's control network, so ssh from core to every node
+# must work without a password (see "SSH" below).
+#
+#   measure-cutover.sh [--mode dual|none] [--runs N] [--pps N] [--to edge|central]
+#                      [--settle S] [--after S] [--out DIR]
+#
+#   --mode dual   (default) a full migration per run: the proxy replays U17 to the
+#                 target and dual-writes, set-role.sh takeover moves the transport,
+#                 then commit and tidy the roles. Runs alternate direction.
+#                 Expect zero probe loss: this is the system under test.
+#   --mode none   transport only: takeover without copying any state, then back.
+#                 Probe loss = the window in which traffic already reaches a UPF
+#                 that has no sessions. This is the "no dual-write" baseline.
+#   --runs N      repetitions (default 1; use ~30 for the paper)
+#   --pps N       probe rate (default 5000); the switch is resolved to 1/pps
+#   --to SITE     first target (default: the site that is not active now)
+#   --settle S    seconds of probe traffic before the takeover (default 5; the
+#                 charging check calibrates on usage reports before T0)
+#   --after S     seconds recorded after the takeover (default 8)
+#   --out DIR     results (default ~/cutover-results); one directory per run
+#                 and one row per run in DIR/cutover.csv
+#   --no-n4-load  don't send Modifications during the run (dual mode sends
+#                 them for all sessions every 0.5 s, for N4 latency per phase)
+#   --n4-base N   pfcpsim baseID the sessions were created with (default 2)
+#
+# Per run, it records on each node:
+#   agg-pe   BGP (tcp/179), FIB changes, uplink probe packets on both core-facing links
+#   dn-pe    BGP, FIB changes, downlink probe packets on its core link (with labels)
+#   core-p   BGP (the route reflector)
+#   *-dc-pe  BGP (the target site's eBGP UPDATE arrives here)
+#   *-site   /var/log/u17-roles.log (T0 = start of set-role.sh)
+#   gnb      probe.py output and per-packet log (loss, RTT, reordering: probe-effects.py)
+#   *-site   CPU and RAPL energy every 100 ms (power-sample.py)
+#   core     the proxy's usage ledger for the probe's session, N4 latency records
+#            and migration phase times (charging check, N4 latency per phase)
+#   all      clock offset (chronyc tracking, or ntpq -c rv)
+# and then runs analyze-cutover.py on the run directory.
+#
+# Summary over all runs:  analyze-cutover.py summary ~/cutover-results/cutover.csv
+#
+# SSH: on most CloudLab clusters your home directory is shared between the
+# nodes, so this is enough, once, on core:
+#   ssh-keygen -t ed25519 -N '' -f ~/.ssh/id_ed25519 && cat ~/.ssh/id_ed25519.pub >>~/.ssh/authorized_keys
+# Otherwise log in to core with agent forwarding (ssh -A) from your machine.
+set -euo pipefail
+SCRIPTS=/local/repository/scripts
+source "$SCRIPTS/common.sh"
+
+MODE=dual RUNS=1 PPS=5000 TO=auto SETTLE=5 AFTER=8 OUT=$HOME/cutover-results N4_LOAD=1 N4_BASE=2
+while [ $# -gt 0 ]; do
+	case $1 in
+	--mode) MODE=$2; shift 2 ;;
+	--runs) RUNS=$2; shift 2 ;;
+	--pps) PPS=$2; shift 2 ;;
+	--to) TO=$2; shift 2 ;;
+	--settle) SETTLE=$2; shift 2 ;;
+	--after) AFTER=$2; shift 2 ;;
+	--out) OUT=$2; shift 2 ;;
+	--no-n4-load) N4_LOAD=0; shift ;;
+	--n4-base) N4_BASE=$2; shift 2 ;;
+	-h | --help) sed -n '2,48p' "$0"; exit 0 ;;
+	*) echo "unknown option $1 (see --help)" >&2; exit 1 ;;
+	esac
+done
+case $MODE in dual | none) ;; *) echo "--mode must be dual or none" >&2; exit 1 ;; esac
+[ "$(id -u)" -ne 0 ] || { echo "run as your own user, not root (it uses your SSH keys)" >&2; exit 1; }
+mkdir -p "$OUT"
+
+ROUTERS="core-p agg-pe edge-dc-pe central-dc-pe dn-pe"
+NODES="$ROUTERS edge-site central-site gnb"
+SSH_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
+	-o LogLevel=ERROR -o ConnectTimeout=5)
+
+# Control-network address of each node, from the CloudLab manifest.
+declare -A HOST
+while read -r n h; do HOST[$n]=$h; done < <(
+	python3 - $NODES <<'EOF'
+import sys
+sys.path.insert(0, "/local/repository/scripts")
+from probe import find_node
+for n in sys.argv[1:]:
+    print(n, find_node(n))
+EOF
+)
+
+r() { local n=$1; shift; ssh "${SSH_OPTS[@]}" "${HOST[$n]}" "$@"; }
+
+rank() { case $1 in takeover) echo 3 ;; primary) echo 2 ;; backup) echo 1 ;; *) echo 0 ;; esac; }
+role_of() { r "$1-site" cat /local/upf-run/role 2>/dev/null || echo unknown; }
+
+active_site() {
+	local e c
+	e=$(role_of edge) c=$(role_of central)
+	if [ "$(rank "$e")" -gt "$(rank "$c")" ]; then echo edge; else echo central; fi
+}
+
+other() { [ "$1" = edge ] && echo central || echo edge; }
+
+preflight() {
+	log "checking SSH to all nodes"
+	local n bad=0
+	for n in $NODES; do
+		if ! r "$n" true; then echo "  cannot ssh to $n (${HOST[$n]})" >&2; bad=1; fi
+	done
+	[ $bad -eq 0 ] || { echo "fix SSH first (see the comment at the top of this script)" >&2; exit 1; }
+	for n in $NODES; do
+		r "$n" "command -v chronyc >/dev/null || command -v ntpq >/dev/null" ||
+			log "  note: neither chronyc nor ntpq on $n; its clock offset will be missing"
+	done
+	local phase
+	phase=$(curl -s localhost:8081/v1/migrate | jq -r '.phase // "idle"')
+	case $phase in replaying | dual-write | draining)
+		echo "a migration is in progress (phase $phase); finish or abort it first" >&2; exit 1 ;;
+	esac
+	[ "$(curl -s localhost:8081/v1/sessions | jq 'length')" -gt 0 ] ||
+		{ echo "the proxy has no sessions; run sessions.sh create 1 first" >&2; exit 1; }
+}
+
+# UL TEID and UE IP of session 0, for probe.py on the gNB.
+probe_target() {
+	curl -s localhost:8081/v1/sessions | jq -r '
+		.[0].rules.pdrs as $p
+		| [($p[] | select(.source == "access") | .teid), (first($p[] | .ue_ip // empty))]
+		| @tsv'
+}
+
+# Start a recorder on a node; it stops by itself after $DUR seconds.
+start_recorders() {
+	local d=$1 n
+	for n in $ROUTERS; do
+		r "$n" "mkdir -p $d && (chronyc tracking || ntpq -c rv) >$d/clock.txt 2>&1 || true;
+			nohup sudo timeout $DUR tcpdump -i any -nn -s 200 -Z root -w $d/bgp.pcap 'tcp port 179' </dev/null >$d/tcpdump-bgp.log 2>&1 &"
+	done
+	for n in agg-pe dn-pe; do
+		r "$n" "nohup sudo bash -c 'timeout $DUR ip monitor route | python3 -u $SCRIPTS/ts-lines.py >$d/fib.log' </dev/null >/dev/null 2>&1 &"
+	done
+	# Probe packets leaving agg-pe (uplink) on each core-facing link, and dn-pe (downlink).
+	for spec in "agg-pe agg-edge 10.0.23.1" "agg-pe agg-core 10.0.12.0" "dn-pe dn-core 10.0.15.0"; do
+		set -- $spec
+		r "$1" "IF=\$(ip -o -4 addr show | awk '\$4 ~ \"^$3/\" {sub(\"@.*\", \"\", \$2); print \$2; exit}');
+			nohup sudo timeout $DUR tcpdump -i \"\$IF\" -Q out -nn -s 160 -Z root -w $d/data-$2.pcap mpls </dev/null >$d/tcpdump-$2.log 2>&1 &"
+	done
+	for n in edge-site central-site gnb; do
+		r "$n" "mkdir -p $d && ((chronyc tracking || ntpq -c rv) >$d/clock.txt 2>&1 || true)"
+	done
+}
+
+collect() {
+	local d=$1 dest=$2 n
+	for n in $NODES; do
+		mkdir -p "$dest/$n"
+		case $n in *-site) r "$n" "sudo cp /var/log/u17-roles.log $d/ 2>/dev/null || true" ;; esac
+		r "$n" "sudo chmod -R a+rX $d 2>/dev/null; tar -C $d -cf - . 2>/dev/null" | tar -C "$dest/$n" -xf - || true
+		r "$n" "sudo rm -rf $d" || true
+	done
+}
+
+wait_phase() { # wait_phase <phase...>: until the proxy's migration reaches one of them
+	local ph i
+	for i in $(seq 600); do
+		ph=$(curl -s localhost:8081/v1/migrate | jq -r '.phase // "idle"')
+		for want in "$@"; do [ "$ph" = "$want" ] && return 0; done
+		case $ph in failed | aborted) echo "migration $ph" >&2; curl -s localhost:8081/v1/migrate | jq . >&2; return 1 ;; esac
+		sleep 0.2
+	done
+	echo "timed out waiting for phase $*" >&2
+	return 1
+}
+
+one_run() {
+	local i=$1 frm=$2 to=$3 run d dest teid ue nsess load=""
+	run=$(date +%Y%m%d-%H%M%S)-$i
+	d=/tmp/cutover-$run
+	dest=$OUT/$run
+	mkdir -p "$dest/core"
+	read -r teid ue < <(probe_target)
+	nsess=$(curl -s localhost:8081/v1/sessions | jq length)
+	log "run $i: $frm -> $to ($MODE), probe TEID $teid UE $ue at $PPS pps, $nsess sessions"
+
+	local start
+	start=$(date +%s.%N)
+	cat >"$dest/meta.env" <<EOF
+RUN=$run
+MODE=$MODE
+FROM=$frm
+TO=$to
+PPS=$PPS
+SETTLE=$SETTLE
+AFTER=$AFTER
+START=$start
+TEID=$teid
+UE=$ue
+SESSIONS=$nsess
+EOF
+	# CPU and energy on both sites for the whole run (stopped at the end).
+	for n in edge-site central-site; do
+		r "$n" "mkdir -p $d && nohup sudo timeout 900 python3 $SCRIPTS/power-sample.py --out $d/power.csv \
+			--interval 0.1 </dev/null >$d/power.log 2>&1 &"
+	done
+	# Signalling load: Modifications of all sessions every 0.5 s, from before the
+	# migration until after the takeover, to measure N4 latency in each phase.
+	if [ "$N4_LOAD" = 1 ] && [ "$MODE" = dual ]; then
+		(while [ ! -f "$dest/core/.stop-load" ]; do
+			sudo "$SCRIPTS/sessions.sh" modify "$nsess" "$N4_BASE" >/dev/null 2>&1 || true
+			sleep 0.5
+		done) &
+		load=$!
+		sleep 2   # some latency samples before the migration starts
+	fi
+
+	if [ "$MODE" = dual ]; then
+		"$SCRIPTS/migrate.sh" prepare "$to-site" >/dev/null
+		wait_phase dual-write
+	fi
+
+	start_recorders "$d"
+	sleep 1
+	r gnb "mkdir -p $d && nohup sudo timeout $((SETTLE + AFTER + 5)) python3 $SCRIPTS/probe.py \
+		--teid $teid --ue $ue --pps $PPS --duration $((SETTLE + AFTER)) --log $d/probe.csv </dev/null >$d/probe.txt 2>&1 &"
+	sleep "$SETTLE"
+	r "$to-site" "sudo $SCRIPTS/set-role.sh takeover" >/dev/null
+	sleep "$AFTER"
+	sleep $((DUR - SETTLE - AFTER))   # recorders and probe finish
+	if [ -n "$load" ]; then
+		touch "$dest/core/.stop-load"
+		wait "$load" 2>/dev/null || true
+	fi
+
+	# Leave the system ready for the next run.
+	if [ "$MODE" = dual ]; then
+		"$SCRIPTS/migrate.sh" commit >/dev/null
+		wait_phase "done" idle
+		r "$frm-site" "sudo $SCRIPTS/set-role.sh backup" >/dev/null
+		r "$to-site" "sudo $SCRIPTS/set-role.sh primary" >/dev/null
+	else
+		r "$to-site" "sudo $SCRIPTS/set-role.sh backup" >/dev/null
+	fi
+	sleep 3   # two usage-reporting periods: the last reports and carried-over usage arrive
+
+	for n in edge-site central-site; do
+		r "$n" "sudo pkill -INT -f 'power-sample.py --out $d/power.csv'" || true
+	done
+	# The proxy's view: usage ledger of the probe's session, N4 latency, migration phases.
+	local sid
+	sid=$(curl -s localhost:8081/v1/sessions | jq -r '.[0].proxy_seid')
+	curl -s "localhost:8081/v1/usage/log?session=$sid&since=$start" >"$dest/core/usage.json"
+	curl -s "localhost:8081/v1/n4/log?since=$start" >"$dest/core/n4.json"
+	curl -s localhost:8081/v1/migrate >"$dest/core/migrate.json"
+	rm -f "$dest/core/.stop-load"
+	sleep 1
+	collect "$d" "$dest"
+
+	python3 "$SCRIPTS/analyze-cutover.py" run "$dest" --csv "$OUT/cutover.csv" || log "analysis of $dest failed"
+}
+
+DUR=$((SETTLE + AFTER + 4))
+preflight
+frm=$(active_site)
+to=${TO/auto/$(other "$frm")}
+[ "$to" != "$frm" ] || { echo "$to is already the active site" >&2; exit 1; }
+for i in $(seq "$RUNS"); do
+	one_run "$i" "$frm" "$to"
+	if [ "$MODE" = dual ]; then
+		frm=$to to=$(other "$to")   # the next run moves it back
+	fi
+done
+log "done; summary: $SCRIPTS/analyze-cutover.py summary $OUT/cutover.csv"

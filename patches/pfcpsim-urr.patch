@@ -1,0 +1,69 @@
+diff --git a/internal/pfcpsim/server.go b/internal/pfcpsim/server.go
+index 32b65af..b98c1bd 100644
+--- a/internal/pfcpsim/server.go
++++ b/internal/pfcpsim/server.go
+@@ -231,6 +231,7 @@ func (P pfcpSimService) CreateSession(ctx context.Context, request *pb.CreateSes
+ 				WithFARID(uplinkFarID).
+ 				AddQERID(sessQerID).
+ 				AddQERID(uplinkAppQerID).
++				AddURRID(urrId). // the periodic URR: measure this session's uplink
+ 				WithN3Address(upfN3Address).
+ 				WithSDFFilter(SDFFilter).
+ 				WithPrecedence(precedence).
+@@ -245,6 +246,7 @@ func (P pfcpSimService) CreateSession(ctx context.Context, request *pb.CreateSes
+ 				WithSDFFilter(SDFFilter).
+ 				AddQERID(sessQerID).
+ 				AddQERID(downlinkAppQerID).
++				AddURRID(urrId). // and its downlink
+ 				WithFARID(downlinkFarID).
+ 				MarkAsDownlink().
+ 				BuildPDR()
+diff --git a/pkg/pfcpsim/session/pdr_builder.go b/pkg/pfcpsim/session/pdr_builder.go
+index 13d335f..5c889a5 100644
+--- a/pkg/pfcpsim/session/pdr_builder.go
++++ b/pkg/pfcpsim/session/pdr_builder.go
+@@ -15,6 +15,7 @@ type pdrBuilder struct {
+ 	ueAddress  string
+ 	n3Address  string
+ 	qerIDs     []*ie.IE
++	urrIDs     []*ie.IE
+ 	direction  direction
+ 	precedence uint32
+ 	teid       uint32
+@@ -49,6 +50,7 @@ const (
+ func NewPDRBuilder() *pdrBuilder {
+ 	return &pdrBuilder{
+ 		qerIDs: make([]*ie.IE, 0),
++		urrIDs: make([]*ie.IE, 0),
+ 	}
+ }
+ 
+@@ -112,6 +114,12 @@ func (b *pdrBuilder) AddQERID(qerID uint32) *pdrBuilder {
+ 	return b
+ }
+ 
++// AddURRID links a URR to the PDR, so the UPF measures the PDR's traffic for it.
++func (b *pdrBuilder) AddURRID(urrID uint32) *pdrBuilder {
++	b.urrIDs = append(b.urrIDs, ie.NewURRID(urrID))
++	return b
++}
++
+ func (b *pdrBuilder) WithFARID(farID uint32) *pdrBuilder {
+ 	b.farID = farID
+ 	return b
+@@ -191,6 +199,7 @@ func (b *pdrBuilder) BuildPDR() *ie.IE {
+ 
+ 		pdr.Add(pdi)
+ 		pdr.Add(b.qerIDs...)
++		pdr.Add(b.urrIDs...)
+ 
+ 		if b.method == Delete {
+ 			return newRemovePDR(pdr)
+@@ -218,6 +227,7 @@ func (b *pdrBuilder) BuildPDR() *ie.IE {
+ 
+ 	pdr.Add(pdi)
+ 	pdr.Add(b.qerIDs...)
++	pdr.Add(b.urrIDs...)
+ 
+ 	if b.method == Delete {
+ 		newRemovePDR(pdr)
