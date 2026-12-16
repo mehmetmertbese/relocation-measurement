@@ -72,8 +72,9 @@ mkdir -p "$OUT"
 
 ROUTERS="core-p agg-pe edge-dc-pe central-dc-pe dn-pe"
 NODES="$ROUTERS edge-site central-site gnb"
-SSH_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
-	-o LogLevel=ERROR -o ConnectTimeout=5)
+SSH_OPTS=(-n -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
+	-o LogLevel=ERROR -o ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=3)
+api() { curl -s -m 5 "localhost:8081$1"; }
 
 # Control-network address of each node, from the CloudLab manifest.
 declare -A HOST
@@ -112,17 +113,31 @@ preflight() {
 			log "  note: neither chronyc nor ntpq on $n; its clock offset will be missing"
 	done
 	local phase
-	phase=$(curl -s localhost:8081/v1/migrate | jq -r '.phase // "idle"')
+	phase=$(api /v1/migrate | jq -r '.phase // "idle"')
 	case $phase in replaying | dual-write | draining)
 		echo "a migration is in progress (phase $phase); finish or abort it first" >&2; exit 1 ;;
 	esac
-	[ "$(curl -s localhost:8081/v1/sessions | jq 'length')" -gt 0 ] ||
+	[ "$(api /v1/sessions | jq 'length')" -gt 0 ] ||
 		{ echo "the proxy has no sessions; run sessions.sh create 1 first" >&2; exit 1; }
+	# The site roles (which site the transport prefers) and the proxy (which UPF
+	# the SMF's sessions live on) must agree, or the migration starts from the
+	# wrong side.
+	local site upf
+	site=$(active_site)
+	upf=$(api /v1/upfs | jq -r '.[] | select(.active) | .name')
+	log "transport prefers $site-site; the proxy's active UPF is ${upf:-none}"
+	if [ "$upf" != "$site-site" ]; then
+		echo "the roles and the proxy disagree: the transport sends U17 to $site-site, but the proxy's" >&2
+		echo "sessions are active on ${upf:-no UPF}. Either migrate the proxy to $site-site" >&2
+		echo "(migrate.sh prepare $site-site; migrate.sh wait; migrate.sh commit), or set the roles" >&2
+		echo "back: set-role.sh primary on ${upf%-site}-site, set-role.sh backup on the other." >&2
+		exit 1
+	fi
 }
 
 # UL TEID and UE IP of session 0, for probe.py on the gNB.
 probe_target() {
-	curl -s localhost:8081/v1/sessions | jq -r '
+	api /v1/sessions | jq -r '
 		.[0].rules.pdrs as $p
 		| [($p[] | select(.source == "access") | .teid), (first($p[] | .ue_ip // empty))]
 		| @tsv'
@@ -162,9 +177,9 @@ collect() {
 wait_phase() { # wait_phase <phase...>: until the proxy's migration reaches one of them
 	local ph i
 	for i in $(seq 600); do
-		ph=$(curl -s localhost:8081/v1/migrate | jq -r '.phase // "idle"')
+		ph=$(api /v1/migrate | jq -r '.phase // "idle"')
 		for want in "$@"; do [ "$ph" = "$want" ] && return 0; done
-		case $ph in failed | aborted) echo "migration $ph" >&2; curl -s localhost:8081/v1/migrate | jq . >&2; return 1 ;; esac
+		case $ph in failed | aborted) echo "migration $ph" >&2; api /v1/migrate | jq . >&2; return 1 ;; esac
 		sleep 0.2
 	done
 	echo "timed out waiting for phase $*" >&2
@@ -178,7 +193,7 @@ one_run() {
 	dest=$OUT/$run
 	mkdir -p "$dest/core"
 	read -r teid ue < <(probe_target)
-	nsess=$(curl -s localhost:8081/v1/sessions | jq length)
+	nsess=$(api /v1/sessions | jq length)
 	log "run $i: $frm -> $to ($MODE), probe TEID $teid UE $ue at $PPS pps, $nsess sessions"
 
 	local start
@@ -196,6 +211,7 @@ TEID=$teid
 UE=$ue
 SESSIONS=$nsess
 EOF
+	log "  starting power samplers on the sites"
 	# CPU and energy on both sites for the whole run (stopped at the end).
 	for n in edge-site central-site; do
 		r "$n" "mkdir -p $d && nohup sudo timeout 900 python3 $SCRIPTS/power-sample.py --out $d/power.csv \
@@ -209,14 +225,24 @@ EOF
 			sleep 0.5
 		done) &
 		load=$!
+		log "  N4 load: Modification of $nsess sessions every 0.5 s"
 		sleep 2   # some latency samples before the migration starts
 	fi
 
 	if [ "$MODE" = dual ]; then
-		"$SCRIPTS/migrate.sh" prepare "$to-site" >/dev/null
+		log "  prepare: replaying U17 to $to-site"
+		local resp
+		resp=$("$SCRIPTS/migrate.sh" prepare "$to-site")
+		if [ "$(jq -r '.error // empty' <<<"$resp")" != "" ]; then
+			echo "the proxy refused the migration: $(jq -r .error <<<"$resp")" >&2
+			[ -n "$load" ] && { touch "$dest/core/.stop-load"; wait "$load" 2>/dev/null || true; }
+			exit 1
+		fi
 		wait_phase dual-write
+		log "  dual-write reached"
 	fi
 
+	log "  recorders and probe ($((SETTLE + AFTER)) s), takeover by $to-site after ${SETTLE} s"
 	start_recorders "$d"
 	sleep 1
 	r gnb "mkdir -p $d && nohup sudo timeout $((SETTLE + AFTER + 5)) python3 $SCRIPTS/probe.py \
@@ -232,6 +258,7 @@ EOF
 
 	# Leave the system ready for the next run.
 	if [ "$MODE" = dual ]; then
+		log "  commit and drain"
 		"$SCRIPTS/migrate.sh" commit >/dev/null
 		wait_phase "done" idle
 		r "$frm-site" "sudo $SCRIPTS/set-role.sh backup" >/dev/null
@@ -246,12 +273,13 @@ EOF
 	done
 	# The proxy's view: usage ledger of the probe's session, N4 latency, migration phases.
 	local sid
-	sid=$(curl -s localhost:8081/v1/sessions | jq -r '.[0].proxy_seid')
-	curl -s "localhost:8081/v1/usage/log?session=$sid&since=$start" >"$dest/core/usage.json"
-	curl -s "localhost:8081/v1/n4/log?since=$start" >"$dest/core/n4.json"
-	curl -s localhost:8081/v1/migrate >"$dest/core/migrate.json"
+	sid=$(api /v1/sessions | jq -r '.[0].proxy_seid')
+	api "/v1/usage/log?session=$sid&since=$start" >"$dest/core/usage.json"
+	api "/v1/n4/log?since=$start" >"$dest/core/n4.json"
+	api /v1/migrate >"$dest/core/migrate.json"
 	rm -f "$dest/core/.stop-load"
 	sleep 1
+	log "  collecting from all nodes"
 	collect "$d" "$dest"
 
 	python3 "$SCRIPTS/analyze-cutover.py" run "$dest" --csv "$OUT/cutover.csv" || log "analysis of $dest failed"

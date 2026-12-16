@@ -82,11 +82,19 @@ nat_configure() {
 	modprobe br_netfilter 2>/dev/null || true
 	natx sysctl -qw net.bridge.bridge-nf-call-iptables=1 2>/dev/null ||
 		sysctl -qw net.bridge.bridge-nf-call-iptables=1
-	# Downlink: after un-NAT, br_netfilter looks up the new destination and only
-	# keeps bridging if the route points back into the bridge; without this
-	# route the replies to the public block are dropped.
-	natx sysctl -qw net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0 2>/dev/null || true
-	natx ip route replace "$UE_POOL" dev br-n6
+	# Downlink: after un-NAT (public block -> UE address), br_netfilter routes
+	# the new destination and resolves its neighbour to set the frame's
+	# destination MAC. The route must point back into the bridge, and its next
+	# hop must be the UPF: the UE addresses themselves never answer ARP. So the
+	# UE pool goes via the UPF's N6 address, with the veth's MAC fixed (no ARP).
+	# That lookup also checks the source (10.60.0.x) with rp_filter, and this
+	# namespace has no route back to it: the bridge must not filter. The
+	# namespace copied the host's IPv4 defaults (Ubuntu: loose), and br-n6 was
+	# created with them, so set it on br-n6 itself, not only on all/default.
+	natx sysctl -qw net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0 \
+		net.ipv4.conf.br-n6.rp_filter=0
+	natx ip route replace "$UE_POOL" via "$N6_LINK" dev br-n6 onlink
+	natx ip neigh replace "$N6_LINK" lladdr "$(nsx cat /sys/class/net/n6upf/address)" dev br-n6 nud permanent
 	# Pick up mid-stream TCP after a move, and don't drop it on window tracking.
 	natx sysctl -qw net.netfilter.nf_conntrack_tcp_loose=1 net.netfilter.nf_conntrack_tcp_be_liberal=1 2>/dev/null || true
 	# The UPF reads n6upf with AF_PACKET: no GRO/GSO super-packets on this path.
