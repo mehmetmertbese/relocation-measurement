@@ -25,6 +25,9 @@ Columns:
   probe_*          from probe.py: packets sent and lost, longest gap
   rtt_before_ms / rtt_after_ms / rtt_settled_ms / reordered / reorder_extent / duplicates
                    effects on the probe traffic (probe-effects.py on the per-packet log)
+  tcp_*            with --traffic tcp (tcp-effects.py on the UE's capture): completed (1/0),
+                   longest stall and its start, goodput dip start and recovery, goodput
+                   before and minimum, retransmissions, duplicate ACKs, max RTT at the switch
   chg_ul_err_pkts / chg_dl_err_pkts
                    charging error for the probe's session (charging-check.py): what the
                    SMF was told minus what the probe sent, in packets; < 0 = usage lost
@@ -58,13 +61,15 @@ U17_N3 = "10.30.17.1"
 UE_POOL = "10.100.17.0/28"
 NAT_POOL = "198.51.100.16/28"
 
-COLUMNS = ["run", "mode", "from", "to", "pps", "role_cmd_ms",
+COLUMNS = ["run", "mode", "traffic", "from", "to", "pps", "role_cmd_ms",
            "bgp_site_to_pe", "bgp_pe_to_rr", "bgp_rr_to_agg", "bgp_rr_to_dn",
            "fib_agg", "fib_dn",
            "ul_last_old", "ul_first_new", "ul_switch_gap_ms",
            "dl_last_old", "dl_first_new", "dl_switch_gap_ms",
            "probe_sent", "probe_lost", "probe_longest_gap_ms",
            "rtt_before_ms", "rtt_after_ms", "rtt_settled_ms", "reordered", "reorder_extent", "duplicates",
+           "tcp_completed", "tcp_stall_ms", "tcp_stall_start_ms", "tcp_dip_start_ms", "tcp_recovery_ms",
+           "tcp_mbps_before", "tcp_mbps_min", "tcp_retrans", "tcp_dupacks", "tcp_rtt_max_ms",
            "chg_ul_err_pkts", "chg_dl_err_pkts", "chg_proxy_loss_bytes",
            "n4_mod_p50_ms", "n4_mod_p95_ms", "n4_mod_dw_p50_ms", "n4_mod_dw_p95_ms",
            "overlap_s", "edge_w_before", "edge_w_overlap", "central_w_before", "central_w_overlap",
@@ -352,6 +357,30 @@ def charging(run_dir, t0):
         return {}
 
 
+def tcp_metrics(run_dir, t0):
+    """TCP behaviour around T0 (tcp-effects.py on gnb/ue.pcap and gnb/iperf.json)."""
+    pcap = os.path.join(run_dir, "gnb", "ue.pcap")
+    if not os.path.exists(pcap):
+        return {}
+    te = load_script("tcp-effects.py")
+    try:
+        r = te.analyze(te.tcp_segments(pcap), t0)
+    except SystemExit as e:
+        print("TCP analysis: %s" % e)
+        return {}
+    ip = os.path.join(run_dir, "gnb", "iperf.json")
+    if os.path.exists(ip):
+        r.update(te.iperf_summary(ip))
+    return {
+        "tcp_completed": (1 if r.get("iperf_completed") else 0) if "iperf_completed" in r else None,
+        "tcp_stall_ms": r["stall_ms"], "tcp_stall_start_ms": r["stall_start_ms"],
+        "tcp_dip_start_ms": r["dip_start_ms"], "tcp_recovery_ms": r["recovery_ms"],
+        "tcp_mbps_before": r["mbps_before"], "tcp_mbps_min": r["mbps_min_around_t0"],
+        "tcp_retrans": r["retransmissions"], "tcp_dupacks": r["dupacks"], "tcp_rtt_max_ms": r["rtt_max_switch_ms"],
+        "_tcp_error": r.get("iperf_error"), "_tcp_direction": r["direction"],
+    }
+
+
 def quantile(v, q):
     v = sorted(v)
     return round(v[min(len(v) - 1, int(q * (len(v) - 1) + 0.5))], 3) if v else None
@@ -460,7 +489,8 @@ def analyze(run_dir):
     def bgp(node):
         return bgp_updates(os.path.join(run_dir, node, "bgp.pcap"))
 
-    row = {"run": meta["RUN"], "mode": meta["MODE"], "from": frm, "to": to, "pps": meta["PPS"],
+    row = {"run": meta["RUN"], "mode": meta["MODE"], "traffic": meta.get("TRAFFIC", "probe"),
+           "from": frm, "to": to, "pps": meta["PPS"],
            "role_cmd_ms": ms(t1, t0)}
     row["bgp_site_to_pe"] = ms(first_after(bgp(to + "-dc-pe"), t0, lambda s, d: s in SITE_IPS[to]), t0)
     row["bgp_pe_to_rr"] = ms(first_after(bgp("core-p"), t0, lambda s, d: s == PE_LO[to]), t0)
@@ -480,6 +510,11 @@ def analyze(run_dir):
     fx = probe_effects(run_dir, t0)
     for k in ("rtt_before_ms", "rtt_after_ms", "rtt_settled_ms", "reordered", "reorder_extent", "duplicates"):
         row[k] = fx.get(k)
+    tcp = tcp_metrics(run_dir, t0)
+    for k in COLUMNS:
+        if k.startswith("tcp_"):
+            row[k] = tcp.get(k)
+    row["_tcp_error"], row["_tcp_direction"] = tcp.get("_tcp_error"), tcp.get("_tcp_direction")
     ch = charging(run_dir, t0)
     row["chg_ul_err_pkts"], row["chg_dl_err_pkts"] = ch.get("ul_error_packets"), ch.get("dl_error_packets")
     row["chg_proxy_loss_bytes"] = ch.get("proxy_loss_bytes")
@@ -514,6 +549,13 @@ def print_run(row, ul, dl):
     print("  probe RTT %s -> %s ms, settled at %s ms; reordered %s (extent %s), duplicates %s" % (
         row["rtt_before_ms"], row["rtt_after_ms"], row["rtt_settled_ms"],
         row["reordered"], row["reorder_extent"], row["duplicates"]))
+    if row.get("_tcp_direction"):
+        print("  TCP %s: %s; stall %s ms from %s; goodput %s Mbit/s, min %s, dip %s -> recovered %s; "
+              "%s retransmissions, %s dup ACKs, max RTT %s ms%s" % (
+                  row["_tcp_direction"], {1: "completed", 0: "BROKEN"}.get(row["tcp_completed"], "?"),
+                  row["tcp_stall_ms"], row["tcp_stall_start_ms"], row["tcp_mbps_before"], row["tcp_mbps_min"],
+                  row["tcp_dip_start_ms"], row["tcp_recovery_ms"], row["tcp_retrans"], row["tcp_dupacks"],
+                  row["tcp_rtt_max_ms"], "" if not row.get("_tcp_error") else " (iperf3: %s)" % row["_tcp_error"]))
     print("  charging error (SMF told - probe sent): uplink %s, downlink %s packets; proxy dropped %s B" % (
         row["chg_ul_err_pkts"], row["chg_dl_err_pkts"], row["chg_proxy_loss_bytes"]))
     print("  N4 Modification latency: p50/p95 %s/%s ms normally, %s/%s ms in dual-write" % (
@@ -530,12 +572,28 @@ def cmd_run(a):
     row, ul, dl = analyze(a.run_dir)
     print_run(row, ul, dl)
     if a.csv:
-        new = not os.path.exists(a.csv)
-        with open(a.csv, "a", newline="") as f:
-            w = csv.DictWriter(f, fieldnames=COLUMNS)
-            if new:
+        append_row(a.csv, row)
+
+
+def append_row(path, row):
+    """Append a row; a CSV written by an older version (other columns) is
+    rewritten with the current columns first, keeping its rows."""
+    if os.path.exists(path):
+        with open(path, newline="") as f:
+            rd = csv.DictReader(f)
+            header, old = rd.fieldnames or [], list(rd)
+        if header != COLUMNS:
+            with open(path, "w", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=COLUMNS, extrasaction="ignore")
                 w.writeheader()
-            w.writerow(row)
+                for r in old:
+                    w.writerow(r)
+    new = not os.path.exists(path)
+    with open(path, "a", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=COLUMNS, extrasaction="ignore")
+        if new:
+            w.writeheader()
+        w.writerow(row)
 
 
 def cmd_summary(a):
@@ -543,10 +601,10 @@ def cmd_summary(a):
         rows = list(csv.DictReader(f))
     groups = {}
     for r in rows:
-        groups.setdefault((r["mode"], r["from"], r["to"]), []).append(r)
-    numeric = COLUMNS[5:]
-    for (mode, frm, to), rs in sorted(groups.items()):
-        print("\n%s mode, %s -> %s: %d runs" % (mode, frm, to, len(rs)))
+        groups.setdefault((r["mode"], r.get("traffic") or "probe", r["from"], r["to"]), []).append(r)
+    numeric = COLUMNS[6:]
+    for (mode, traffic, frm, to), rs in sorted(groups.items()):
+        print("\n%s mode, %s traffic, %s -> %s: %d runs" % (mode, traffic, frm, to, len(rs)))
         print("  %-24s %10s %10s %10s %10s" % ("", "median", "p95", "max", "n"))
         for c in numeric:
             vals = sorted(float(r[c]) for r in rs if r.get(c) not in (None, "", "None"))

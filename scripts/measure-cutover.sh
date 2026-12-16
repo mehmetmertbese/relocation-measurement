@@ -26,6 +26,13 @@
 #   --no-n4-load  don't send Modifications during the run (dual mode sends
 #                 them for all sessions every 0.5 s, for N4 latency per phase)
 #   --n4-base N   pfcpsim baseID the sessions were created with (default 2)
+#   --traffic T   probe (default): probe.py, UDP at --pps, per-packet loss/RTT;
+#                 tcp: a real TCP flow (ue-tun.py + iperf3 to the DN) through the
+#                 switch, captured at the UE: stall, goodput dip and recovery,
+#                 retransmissions, duplicate ACKs, RTT (tcp-effects.py)
+#   --tcp-rate R  iperf3 rate (default 20M; keep below what ue-tun.py can carry)
+#   --tcp-session N   which session the TCP UE uses (default 1)
+#   --tcp-reverse     downlink TCP (the DN sends, iperf3 -R)
 #
 # Per run, it records on each node:
 #   agg-pe   BGP (tcp/179), FIB changes, uplink probe packets on both core-facing links
@@ -33,7 +40,8 @@
 #   core-p   BGP (the route reflector)
 #   *-dc-pe  BGP (the target site's eBGP UPDATE arrives here)
 #   *-site   /var/log/u17-roles.log (T0 = start of set-role.sh)
-#   gnb      probe.py output and per-packet log (loss, RTT, reordering: probe-effects.py)
+#   gnb      probe.py output and per-packet log (loss, RTT, reordering: probe-effects.py),
+#            or with --traffic tcp: iperf3 JSON and a capture of the UE's TCP (ue.pcap)
 #   *-site   CPU and RAPL energy every 100 ms (power-sample.py)
 #   core     the proxy's usage ledger for the probe's session, N4 latency records
 #            and migration phase times (charging check, N4 latency per phase)
@@ -51,6 +59,7 @@ SCRIPTS=/local/repository/scripts
 source "$SCRIPTS/common.sh"
 
 MODE=dual RUNS=1 PPS=5000 TO=auto SETTLE=5 AFTER=8 OUT=$HOME/cutover-results N4_LOAD=1 N4_BASE=2
+TRAFFIC=probe TCP_RATE=20M TCP_SESSION=1 TCP_REVERSE=""
 while [ $# -gt 0 ]; do
 	case $1 in
 	--mode) MODE=$2; shift 2 ;;
@@ -62,16 +71,21 @@ while [ $# -gt 0 ]; do
 	--out) OUT=$2; shift 2 ;;
 	--no-n4-load) N4_LOAD=0; shift ;;
 	--n4-base) N4_BASE=$2; shift 2 ;;
-	-h | --help) sed -n '2,48p' "$0"; exit 0 ;;
+	--traffic) TRAFFIC=$2; shift 2 ;;
+	--tcp-rate) TCP_RATE=$2; shift 2 ;;
+	--tcp-session) TCP_SESSION=$2; shift 2 ;;
+	--tcp-reverse) TCP_REVERSE=-R; shift ;;
+	-h | --help) sed -n '2,56p' "$0"; exit 0 ;;
 	*) echo "unknown option $1 (see --help)" >&2; exit 1 ;;
 	esac
 done
 case $MODE in dual | none) ;; *) echo "--mode must be dual or none" >&2; exit 1 ;; esac
+case $TRAFFIC in probe | tcp) ;; *) echo "--traffic must be probe or tcp" >&2; exit 1 ;; esac
 [ "$(id -u)" -ne 0 ] || { echo "run as your own user, not root (it uses your SSH keys)" >&2; exit 1; }
 mkdir -p "$OUT"
 
 ROUTERS="core-p agg-pe edge-dc-pe central-dc-pe dn-pe"
-NODES="$ROUTERS edge-site central-site gnb"
+NODES="$ROUTERS edge-site central-site gnb dn-host"
 SSH_OPTS=(-n -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
 	-o LogLevel=ERROR -o ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=3)
 api() { curl -s -m 5 "localhost:8081$1"; }
@@ -136,9 +150,9 @@ preflight() {
 }
 
 # UL TEID and UE IP of session 0, for probe.py on the gNB.
-probe_target() {
-	api /v1/sessions | jq -r '
-		.[0].rules.pdrs as $p
+probe_target() { # probe_target [session index]: UL TEID and UE IP
+	api /v1/sessions | jq -r --argjson i "${1:-0}" '
+		.[$i].rules.pdrs as $p
 		| [($p[] | select(.source == "access") | .teid), (first($p[] | .ue_ip // empty))]
 		| @tsv'
 }
@@ -192,9 +206,15 @@ one_run() {
 	d=/tmp/cutover-$run
 	dest=$OUT/$run
 	mkdir -p "$dest/core"
-	read -r teid ue < <(probe_target)
 	nsess=$(api /v1/sessions | jq length)
-	log "run $i: $frm -> $to ($MODE), probe TEID $teid UE $ue at $PPS pps, $nsess sessions"
+	if [ "$TRAFFIC" = tcp ]; then
+		[ "$TCP_SESSION" -lt "$nsess" ] || { echo "--tcp-session $TCP_SESSION: the proxy has $nsess sessions" >&2; exit 1; }
+		read -r teid ue < <(probe_target "$TCP_SESSION")
+		log "run $i: $frm -> $to ($MODE), TCP ${TCP_REVERSE:+downlink }at $TCP_RATE, UE $ue (session $TCP_SESSION), $nsess sessions"
+	else
+		read -r teid ue < <(probe_target 0)
+		log "run $i: $frm -> $to ($MODE), probe TEID $teid UE $ue at $PPS pps, $nsess sessions"
+	fi
 
 	local start
 	start=$(date +%s.%N)
@@ -210,11 +230,14 @@ START=$start
 TEID=$teid
 UE=$ue
 SESSIONS=$nsess
+TRAFFIC=$TRAFFIC
+TCP_RATE=$TCP_RATE
+TCP_REVERSE=$TCP_REVERSE
 EOF
 	log "  starting power samplers on the sites"
 	# CPU and energy on both sites for the whole run (stopped at the end).
 	for n in edge-site central-site; do
-		r "$n" "mkdir -p $d && nohup sudo timeout 900 python3 $SCRIPTS/power-sample.py --out $d/power.csv \
+		r "$n" "mkdir -p $d; nohup sudo timeout 900 python3 $SCRIPTS/power-sample.py --out $d/power.csv \
 			--interval 0.1 </dev/null >$d/power.log 2>&1 &"
 	done
 	# Signalling load: Modifications of all sessions every 0.5 s, from before the
@@ -242,15 +265,36 @@ EOF
 		log "  dual-write reached"
 	fi
 
-	log "  recorders and probe ($((SETTLE + AFTER)) s), takeover by $to-site after ${SETTLE} s"
+	if [ "$TRAFFIC" = tcp ]; then
+		# A clean iperf3 server (an aborted test leaves it refusing clients), then
+		# the UE: its namespace exists once ue-tun.py is up.
+		r dn-host "sudo systemctl restart dn-iperf3"
+		r gnb "mkdir -p $d; sudo pkill -f ue-tun.py; nohup sudo timeout $((DUR + 30)) python3 $SCRIPTS/ue-tun.py \
+			--teid $teid --ue $ue </dev/null >$d/ue-tun.txt 2>&1 &"
+		for _ in $(seq 40); do r gnb "ip netns list | grep -qw ue" && break; sleep 0.25; done
+		r gnb "ip netns list | grep -qw ue" || { echo "ue-tun.py did not start; see $d/ue-tun.txt on gnb" >&2; exit 1; }
+	fi
+	log "  recorders and $TRAFFIC traffic ($((SETTLE + AFTER)) s), takeover by $to-site after ${SETTLE} s"
 	start_recorders "$d"
 	sleep 1
-	r gnb "mkdir -p $d && nohup sudo timeout $((SETTLE + AFTER + 5)) python3 $SCRIPTS/probe.py \
-		--teid $teid --ue $ue --pps $PPS --duration $((SETTLE + AFTER)) --log $d/probe.csv </dev/null >$d/probe.txt 2>&1 &"
+	if [ "$TRAFFIC" = tcp ]; then
+		r gnb "nohup sudo timeout $((SETTLE + AFTER + 3)) ip netns exec ue tcpdump -i ue0 -nn -s 96 -Z root \
+			-w $d/ue.pcap tcp port 5201 </dev/null >$d/tcpdump-ue.log 2>&1 &"
+		sleep 0.5
+		r gnb "nohup sudo timeout $((SETTLE + AFTER + 10)) ip netns exec ue iperf3 -c $DN_IP -t $((SETTLE + AFTER)) \
+			-b $TCP_RATE -i 0.1 -J $TCP_REVERSE </dev/null >$d/iperf.json 2>$d/iperf.err &"
+	else
+		r gnb "mkdir -p $d; nohup sudo timeout $((SETTLE + AFTER + 5)) python3 $SCRIPTS/probe.py \
+			--teid $teid --ue $ue --pps $PPS --duration $((SETTLE + AFTER)) --log $d/probe.csv </dev/null >$d/probe.txt 2>&1 &"
+	fi
 	sleep "$SETTLE"
 	r "$to-site" "sudo $SCRIPTS/set-role.sh takeover" >/dev/null
 	sleep "$AFTER"
-	sleep $((DUR - SETTLE - AFTER))   # recorders and probe finish
+	sleep $((DUR - SETTLE - AFTER))   # recorders and traffic finish
+	if [ "$TRAFFIC" = tcp ]; then
+		sleep 2   # iperf3 writes its JSON after the test
+		r gnb "sudo pkill -INT -f ue-tun.py" || true
+	fi
 	if [ -n "$load" ]; then
 		touch "$dest/core/.stop-load"
 		wait "$load" 2>/dev/null || true

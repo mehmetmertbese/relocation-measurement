@@ -212,6 +212,33 @@ with `analyze-cutover.py run <dir>`.
 Before comparing numbers, check the BGP timers (`show bgp neighbors` →
 "advertisement runs"); the PE–site sessions use `advertisement-interval 0`.
 
+### TCP through the cutover
+
+`--traffic tcp` runs a real TCP flow instead of the probe: `ue-tun.py` puts a
+session's UE address (default session 1) into a namespace `ue` on the gNB,
+iperf3 sends to the DN through it, and tcpdump captures the UE's side. Per
+run, `tcp-effects.py` reports whether the flow completed, the longest stall
+(no ACK progress with data outstanding) and when it started, the goodput dip
+and recovery (20 ms bins), retransmissions, duplicate ACKs and the RTT at the
+switch; the columns are `tcp_*` in cutover.csv, and the summary groups runs by
+traffic type.
+
+```
+/local/repository/scripts/measure-cutover.sh --mode dual --traffic tcp --runs 30
+/local/repository/scripts/measure-cutover.sh --mode none --traffic tcp --runs 30   # baseline
+# downlink TCP (the DN sends): add --tcp-reverse; rate: --tcp-rate 20M (default)
+# one run in detail:
+/local/repository/scripts/tcp-effects.py <run>/gnb/ue.pcap --t0 <T0> --iperf <run>/gnb/iperf.json --plot tcp.png
+```
+
+Keep `--tcp-rate` well below what `ue-tun.py` carries (measure it once with
+`ip netns exec ue iperf3 -c 10.60.0.2 -t 10`), so a stall comes from the switch,
+not from a saturated tunnel. The iperf3 server on dn-host is restarted before
+each run (an aborted test leaves it refusing new clients). With the N4 load
+on, the TCP session is modified every 0.5 s too; use `--no-n4-load` to see
+the switch alone. For TCP with NAT, set the mode on both sites first
+(`nat-mode.sh sync|independent|deterministic`).
+
 ### Looking at one cutover
 
 `probe.py --log probe.csv` writes one row per packet (sent, received, order,
@@ -351,6 +378,7 @@ scripts/tcp-stall.py      did an iperf3 flow survive, longest stall, retransmiss
 scripts/analyze-cutover.py  timeline per run, CSV, summary; scripts/ts-lines.py: timestamps lines
 scripts/probe-effects.py  loss, RTT step, reordering, duplicates around a cutover (probe.py --log)
 scripts/charging-check.py usage told to the SMF vs. traffic sent, around a migration
+scripts/tcp-effects.py    TCP stall, goodput dip/recovery, retransmissions, dup ACKs, RTT around a switch
 scripts/power-sample.py   CPU and RAPL energy every 100 ms on a node
 patches/pfcpsim-urr.patch links pfcpsim's periodic URR to its PDRs (applied by setup-core.sh)
 scripts/setup-gnb.sh      gNB endpoint;  scripts/probe.py: GTP-U probe
